@@ -21,10 +21,12 @@ from urllib.parse import urlsplit
 
 import requests
 
-from cyble_client import CybleAPIError, CybleClient
+from cyble_client import IOC_MAX_LIMIT, CybleAPIError, CybleClient
+from cyble_iocs import IocDrift, ioc_key, iter_new_iocs, map_ioc
 from cyble_mapping import DEFAULT_MAX_REPORT_BYTES, VALID_TLP, _alert_identifier, _load_field_map, _map_alert, _safe_tag
-from cyble_sdk import construct_sdk, ingest_reports as _ingest_reports, quiet_sdk_logger, require_sdk, sdk_models
-from cyble_state import STATE_KEY, CheckpointState, poll_lock
+from cyble_sdk import construct_sdk, ingest_indicators as _ingest_indicators, ingest_reports as _ingest_reports
+from cyble_sdk import quiet_sdk_logger, require_sdk, sdk_models
+from cyble_state import IOC_STATE_KEY, STATE_KEY, CheckpointState, poll_lock
 from cyble_version import VERSION
 
 LOGGER = logging.getLogger("cyble_anomali_feed")
@@ -42,6 +44,8 @@ RECENT_ALERT_LIMIT = 50_000
 DISCOVERY_REFRESH_SECONDS = 3600
 MAX_BACKOFF_SECONDS = 900
 SLUG_RE = re.compile(r"[a-z0-9_\-]+")
+# The IOC feed is one more stream next to the per-service alert streams.
+IOC_STREAM = ("cyble_iocs", "last_seen")
 
 
 class IncompletePoll(RuntimeError):
@@ -66,6 +70,7 @@ class WindowStats:
     indicators: int = 0
     unchanged: int = 0
     quarantined: int = 0
+    skipped: int = 0
 
 
 @dataclass
@@ -305,6 +310,9 @@ def _settings() -> dict[str, Any]:
         "tlp": os.environ.get("CYBLE_TLP", "amber").strip().lower(),
         "content_mode": os.environ.get("CYBLE_CONTENT_MODE", "full").strip().lower(),
         "indicator_services": _indicator_services(),
+        "iocs": _env_bool("CYBLE_IOCS_ENABLED", False),
+        "ioc_window": _env_int("CYBLE_IOC_WINDOW_MINUTES", 10, 1, 1440) * 60,
+        "ioc_confidence": _env_bool("CYBLE_IOC_MAP_CONFIDENCE", True),
     }
     if settings["content_mode"] not in {"full", "redacted"}:
         raise ValueError("CYBLE_CONTENT_MODE must be full or redacted.")
@@ -314,6 +322,8 @@ def _settings() -> dict[str, Any]:
         raise ValueError("Keep CYBLE_PAGE_SIZE at 200 or less when CYBLE_WITH_DATA_MESSAGE=true.")
     if settings["overlap"] >= settings["window"]:
         raise ValueError("CYBLE_OVERLAP_SECONDS must be smaller than CYBLE_WINDOW_MINUTES.")
+    if settings["iocs"] and settings["overlap"] >= settings["ioc_window"]:
+        raise ValueError("CYBLE_OVERLAP_SECONDS must be smaller than CYBLE_IOC_WINDOW_MINUTES.")
     if settings["tlp"] not in VALID_TLP:
         raise ValueError("CYBLE_TLP must be one of amber, green, red, or white.")
     if not settings["threat_type"]:
@@ -481,6 +491,62 @@ def _poll_window(client: Any, feed: Any, service: str, stream: str, start: str, 
     raise WindowTooLarge("Page limit reached; the unfinished window will be split and retried.")
 
 
+def _poll_ioc_window(client: Any, feed: Any, start: str, end: str, settings: dict[str, Any],
+                     hard_deadline: float, Indicator: Any, recent: RecentAlerts) -> WindowStats:
+    """Send every IOC whose last_seen is inside one window as a native observable.
+
+    Batches are sent as they are read; the window completes only when the whole
+    range has been read and sent. A replayed window re-sends IOCs, which
+    ThreatStream updates in place.
+    """
+    stats = WindowStats()
+    requests_made = 0
+
+    def before_request() -> None:
+        nonlocal requests_made
+        if STOP.is_set():
+            raise StopRequested()
+        if time.monotonic() >= hard_deadline:
+            raise WindowTooLarge("Run time limit reached inside an IOC window; it will be split and retried.")
+        requests_made += 1
+        if requests_made > settings["max_pages"]:
+            raise WindowTooLarge("Page limit reached in an IOC window; it will be split and retried.")
+
+    def fetch(page_start: str, page_end: str, page: int) -> list[dict[str, Any]]:
+        return client.fetch_iocs(page_start, page_end, page, IOC_MAX_LIMIT)
+
+    try:
+        for rows in iter_new_iocs(fetch, start, end, IOC_MAX_LIMIT, before_request):
+            batch: list[tuple[tuple[str, str], str | None, Any]] = []
+            for row in rows:
+                key = (IOC_STREAM[0], ioc_key(row))
+                digest = RecentAlerts.digest(row)
+                if recent.unchanged(key, digest):
+                    stats.unchanged += 1
+                    continue
+                try:
+                    indicator = map_ioc(row, Indicator, settings["threat_type"], settings["tlp"],
+                                        settings["ioc_confidence"])
+                except (RuntimeError, ValueError, TypeError):
+                    indicator = None
+                if indicator is None:
+                    # Whitelisted, private, or a value the SDK cannot model.
+                    stats.skipped += 1
+                    continue
+                batch.append((key, digest, indicator))
+            if batch:
+                _ingest_indicators(feed, [indicator for _, _, indicator in batch])
+                for key, digest, _ in batch:
+                    recent.remember(key, digest)
+                stats.indicators += len(batch)
+    except IocDrift as exc:
+        raise SourceDrift(str(exc)) from None
+    if stats.indicators:
+        LOGGER.info("IOC window sent start=%s end=%s observables=%d skipped=%d", start, end,
+                    stats.indicators, stats.skipped)
+    return stats
+
+
 def _stream_due(state: CheckpointState, service: str, stream: str, cutoffs: dict[str, datetime],
                 window_seconds: int) -> bool:
     cutoff = cutoffs[stream]
@@ -496,7 +562,7 @@ def _stream_due(state: CheckpointState, service: str, stream: str, cutoffs: dict
 
 def _run_cycle(client: Any, services: list[str], settings: dict[str, Any], models: tuple[Any, Any],
                field_map: dict[str, Any], recent: RecentAlerts, health: StreamHealth,
-               soft_deadline: float, hard_deadline: float) -> CycleResult:
+               soft_deadline: float, hard_deadline: float, recent_iocs: RecentAlerts | None = None) -> CycleResult:
     """Bring every stream up to the current cutoff, one window per stream per round.
 
     New windows start only before soft_deadline; a window already in progress
@@ -504,7 +570,7 @@ def _run_cycle(client: Any, services: list[str], settings: dict[str, Any], model
     """
     result = CycleResult()
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=settings["settle"])
-    cutoffs = {"created_at": cutoff, "updated_at": cutoff,
+    cutoffs = {"created_at": cutoff, "updated_at": cutoff, IOC_STREAM[1]: cutoff,
                RECONCILE_STREAM: cutoff - timedelta(seconds=settings["reconcile_lag"])}
     feed = _new_feed()
     feed.feed_config["cyble_connector_version"] = VERSION
@@ -526,6 +592,14 @@ def _run_cycle(client: Any, services: list[str], settings: dict[str, Any], model
     if settings["reconcile_lag"]:
         kinds.append(RECONCILE_STREAM)
     streams = [(service, kind) for service in services for kind in kinds]
+    states = dict.fromkeys(streams, state)
+    if settings["iocs"]:
+        # Own state key and window: the IOC feed is far busier than any alert service.
+        states[IOC_STREAM] = CheckpointState(feed.feed_config, _company_scope(), _initial_start(cutoff),
+                                             settings["ioc_window"], settings["overlap"], state_key=IOC_STATE_KEY)
+        streams.append(IOC_STREAM)
+    if recent_iocs is None:
+        recent_iocs = RecentAlerts()
     # Streams still waiting out a failure backoff are reported, not hidden.
     started = time.monotonic()
     result.backed_off_streams = sum(1 for key in streams if health.waiting(key, started))
@@ -533,14 +607,16 @@ def _run_cycle(client: Any, services: list[str], settings: dict[str, Any], model
     while not (result.backlog or result.stopped):
         now = time.monotonic()
         active = [key for key in streams if key not in done and not health.waiting(key, now)
-                  and _stream_due(state, *key, cutoffs, settings["window"])]
+                  and _stream_due(states[key], *key, cutoffs,
+                                  settings["ioc_window"] if key == IOC_STREAM else settings["window"])]
         if not active:
             break
         # One window per stream per round, so a busy service cannot hold the
         # cycle while others wait.
-        active.sort(key=lambda key: health.turn_order(key, state.cursor(*key)))
+        active.sort(key=lambda key: health.turn_order(key, states[key].cursor(*key)))
         for service, stream in active:
             key = (service, stream)
+            state = states[key]
             if STOP.is_set():
                 result.stopped = True
                 break
@@ -554,8 +630,12 @@ def _run_cycle(client: Any, services: list[str], settings: dict[str, Any], model
                     done.add(key)
                     continue
                 start, end = bounds
-                stats = _poll_window(client, feed, service, stream, start, end, settings, hard_deadline,
-                                     models, field_map, recent)
+                if key == IOC_STREAM:
+                    stats = _poll_ioc_window(client, feed, start, end, settings, hard_deadline, models[0],
+                                             recent_iocs)
+                else:
+                    stats = _poll_window(client, feed, service, stream, start, end, settings, hard_deadline,
+                                         models, field_map, recent)
             except StopRequested:
                 result.stopped = True
                 break
@@ -655,7 +735,7 @@ def run_daemon() -> None:
     _company_scope()
     services = _configured_services(client)
     models, field_map = sdk_models(), _load_field_map()
-    recent, health = RecentAlerts(), StreamHealth()
+    recent, health, recent_iocs = RecentAlerts(), StreamHealth(), RecentAlerts()
     # Starting new windows stops after this budget so a large backfill is
     # spread over short cycles in which every stream takes a turn.
     cycle_budget = min(settings["run_minutes"] * 60, max(60, 2 * settings["poll_interval"]))
@@ -676,7 +756,7 @@ def run_daemon() -> None:
             result = None
             try:
                 result = _run_cycle(client, services, settings, models, field_map, recent, health,
-                                    started + cycle_budget, started + settings["run_minutes"] * 60)
+                                    started + cycle_budget, started + settings["run_minutes"] * 60, recent_iocs)
                 errors = 0
                 if _healthy(result):
                     last_success = datetime.now(timezone.utc)
@@ -725,6 +805,16 @@ def dry_run() -> None:
         except (CybleAPIError, ValueError, TypeError, RuntimeError) as exc:
             failed += 1
             LOGGER.error("Dry run failed service=%s reason=%s", _safe_tag(service), exc)
+    if settings["iocs"]:
+        try:
+            rows = client.fetch_iocs(_iso_utc(end - timedelta(minutes=10)), _iso_utc(end), 1, 10)
+            mapped = [map_ioc(row, Indicator, settings["threat_type"], settings["tlp"], settings["ioc_confidence"])
+                      for row in rows]
+            LOGGER.info("Dry run IOC feed sampled_iocs=%d mapped_observables=%d", len(rows),
+                        sum(1 for item in mapped if item is not None))
+        except (CybleAPIError, ValueError, TypeError, RuntimeError) as exc:
+            failed += 1
+            LOGGER.error("Dry run failed for the IOC feed reason=%s", exc)
     if failed:
         raise RuntimeError("Dry run encountered service errors; inspect the sanitized status messages.")
 

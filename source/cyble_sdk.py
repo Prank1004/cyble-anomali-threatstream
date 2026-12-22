@@ -173,3 +173,25 @@ def ingest_reports(feed: Any, reports: list[Any]) -> tuple[int, int]:
     # A zero count can mean the SDK accepted an unchanged cached report. The
     # processed IDs above establish report acceptance; IOC processing is async.
     return result
+
+
+def ingest_indicators(feed: Any, indicators: list[Any]) -> None:
+    """Send standalone observables with the SDK's feed.ingest_indicators().
+
+    ThreatStream imports observables asynchronously, so there is no per-item
+    acceptance to check; any SDK exception or warning fails the batch.
+    """
+    if not indicators:
+        return
+    logger = quiet_sdk_logger()
+    capture = SDKFailureCapture()
+    logger.addHandler(capture)
+    try:
+        with _bounded_sdk_upload():
+            feed.ingest_indicators(list(indicators))
+    except Exception:
+        raise RuntimeError("Anomali indicator ingestion failed; its checkpoint was not advanced.") from None
+    finally:
+        logger.removeHandler(capture)
+    if capture.failed:
+        raise RuntimeError("Anomali reported an indicator ingestion warning/error; its checkpoint was not advanced.")

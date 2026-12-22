@@ -53,6 +53,7 @@ This connector polls **Cyble Vision Alerts API v2** and sends private alert bull
 | Bulletins | Creates one private ThreatStream bulletin per alert, retaining every source field and value in its JSON body by default, including raw text, exposed credentials, and personal data. |
 | Change tracking | Collects creation and update changes, then re-reads settled history a day later to catch alerts that arrived late. |
 | Native Indicators | Attaches IPs, domains, URLs, and hashes from IOC services (`iocs` by default) as native Indicators; leak and exposure alerts keep the customer's own assets in the bulletin instead of labelling them malicious. |
+| IOC feed (optional) | With `CYBLE_IOCS_ENABLED=true`, also sends every IOC from Cyble's IOC API as a standalone observable, with Cyble's risk score as its confidence. See [IOC feed](#ioc-feed). |
 | Resilience | Quarantines an unusable alert instead of stalling its service, and shortens oversized source JSON instead of dropping the bulletin. |
 | False positives | Keeps false-positive alert status in the bulletin without creating new indicators for that alert. |
 | Safety | Uses verified TLS, bounded polling, guarded checkpoints, and logs that exclude source payloads and credentials. |
@@ -90,7 +91,7 @@ python3.11 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-Configure the following through the feed runner's secret and environment store. The table covers 11 of the 30 variables in [`.env.example`](.env.example), which documents every name and its default where one exists; the connector does not automatically load `.env` files.
+Configure the following through the feed runner's secret and environment store. The table covers 12 of the 33 variables in [`.env.example`](.env.example), which documents every name and its default where one exists; the connector does not automatically load `.env` files.
 
 | Variable | Value |
 |---|---|
@@ -100,6 +101,7 @@ Configure the following through the feed runner's secret and environment store. 
 | `CYBLE_CONTENT_MODE` | `full` by default; `redacted` is optional |
 | `CYBLE_INDICATOR_SERVICES` | `iocs` by default; services scanned for generic IOC values |
 | `CYBLE_WITH_DATA_MESSAGE` | `true`; required for full-content ingestion |
+| `CYBLE_IOCS_ENABLED` | `false` by default; `true` adds the [IOC feed](#ioc-feed) |
 | `TS_USERNAME`, `TS_API_KEY` | ThreatStream API credentials |
 | `TS_API_URL` | Your ThreatStream API base URL |
 | `TS_FEED_ID`, `TS_FEED_NAME` | Your provisioned feed identity |
@@ -135,6 +137,20 @@ Inspect the version and Cyble catalogue, preview mapping, then start ingestion:
 
 > [!NOTE]
 > `all` selects catalogue entries with `allowAlerts=true`. It covers accessible services exposed by Alerts API v2; it does not add other Cyble product APIs or retrieve fields the API does not return. Discovery does not prove subscription entitlement or a working payload for every service. A service that returns permission or schema errors is retried with backoff; the others keep flowing. Start with the [deployment guide](docs/deployment.md) for feed permissions, rollout, configuration, and content-mode migration.
+
+## IOC feed
+
+Alerts become bulletins. Cyble's threat-intelligence IOCs come from a separate API (`POST https://api.cyble.ai/engine/api/v4/y/iocs`, same token) and become standalone observables in the same feed. Turn it on with `CYBLE_IOCS_ENABLED=true`; it runs as one more stream in the same cycle, with its own checkpoint (`cyble_ioc_state_v1`) and window (`CYBLE_IOC_WINDOW_MINUTES`, 10 by default).
+
+| Cyble IOC field | ThreatStream observable |
+|---|---|
+| `ioc` | Value; the SDK derives the type. URLs listed without a scheme get `http://` |
+| `risk_score` (0-100) | Confidence (`CYBLE_IOC_MAP_CONFIDENCE`), and severity: 80+ very-high, 60+ high, 40+ medium, else low |
+| `first_seen`, `last_seen` | Source created / modified |
+| `behaviour_tags`, `related_malware`, `related_threat_actors` | Tags, next to `cyble_vision` and `cyble_ioc` |
+| `is_whitelisted: true`, private or reserved addresses | Not sent |
+
+The API filters on `last_seen`, so an IOC Cyble sees again comes back in a later window and updates the same observable. That also makes page-number paging lose rows: an IOC that moves out of the window between two page requests shifts the rest up, and one row falls between pages. The connector never pages through a window. Each request reads the newest page below a bound that moves down, so a request is a snapshot. Only a second that holds more than a page of IOCs (Cyble writes IOCs in batches that share one timestamp) is read page by page, and it is re-read until a pass finds nothing new. Expect about 13,000 IOCs an hour and three times the requests plain paging would need: roughly 15 minutes of reading per hour of data.
 
 ## Where every Cyble field goes
 

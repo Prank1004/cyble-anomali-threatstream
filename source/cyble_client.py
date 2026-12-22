@@ -15,6 +15,8 @@ from cyble_version import VERSION
 API_ROOT = "https://bifrost.cyble.ai/ar-apollo-v2/api/v2/y"
 ALERTS_PATH = "/alerts"
 SERVICES_PATH = "/services"
+IOC_URL = "https://api.cyble.ai/engine/api/v4/y/iocs"
+IOC_MAX_LIMIT = 100
 MAX_TAKE = 2000
 MAX_DETAIL_TAKE = 200
 ALERT_CONTAINERS = ("alerts", "items", "results", "records", "rows")
@@ -171,7 +173,7 @@ class CybleClient:
             "User-Agent": f"cyble-anomali-threatstream-feed/{VERSION}",
         }
         retryable = {429, 500, 502, 503, 504}
-        url = API_ROOT + path
+        url = path if path.startswith("https://") else API_ROOT + path
         for attempt in range(self._retries + 1):
             try:
                 response = self._session.request(
@@ -302,4 +304,36 @@ class CybleClient:
             if service in (None, "") and len(set(services)) != 1:
                 raise CybleAPIError("Cyble Alerts API returned a record without an unambiguous service.")
         _check_metadata_flags(payload, services)
+        return rows
+
+    def fetch_iocs(self, start: str, end: str, page: int, limit: int) -> list[dict[str, Any]]:
+        """Fetch one page of the v4 IOC API, newest last_seen first.
+
+        start/end must be YYYY-MM-DDTHH:MM:SS.mmmZ; both are inclusive.
+        """
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= IOC_MAX_LIMIT:
+            raise ValueError(f"IOC page size must be between 1 and {IOC_MAX_LIMIT}.")
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            raise ValueError("IOC page must be a positive integer.")
+        body = {"page": page, "limit": limit, "startDate": start, "endDate": end,
+                "sortBy": "last_seen", "order": "desc"}
+        payload = self._request("POST", IOC_URL, body)
+        if not isinstance(payload, dict):
+            raise CybleAPIError("Cyble IOC API returned an unsupported JSON shape.")
+        _check_envelope(payload)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise CybleAPIError("Cyble IOC API response has no data object.")
+        _check_envelope(data)
+        rows = data.get("iocs") or []
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise CybleAPIError("Cyble IOC API returned an invalid page.")
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("ioc"), str)
+                    or isinstance(row.get("last_seen"), bool) or not isinstance(row.get("last_seen"), int)):
+                raise CybleAPIError("Cyble IOC API returned a malformed IOC record.")
+        last_seen = [row["last_seen"] for row in rows]
+        if last_seen != sorted(last_seen, reverse=True):
+            # Drift-safe paging depends on this order.
+            raise CybleAPIError("Cyble IOC API did not sort the page by last_seen, newest first.")
         return rows

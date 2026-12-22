@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### IOC feed
+
+- Add an optional IOC feed (`CYBLE_IOCS_ENABLED`): every IOC from Cyble's IOC API (v4) becomes a standalone ThreatStream observable via the SDK's `feed.ingest_indicators()`. It runs as one more stream in the polling cycle with its own checkpoint key (`cyble_ioc_state_v1`) and window (`CYBLE_IOC_WINDOW_MINUTES`, default 10).
+- Read IOC windows without page-number drift: each request reads the newest page below a moving `last_seen` bound; a second with more than a page of IOCs is read by page and re-read until a pass adds nothing.
+- Map `risk_score` to observable confidence (`CYBLE_IOC_MAP_CONFIDENCE`, default true) and severity. Skip whitelisted IOCs and private or reserved addresses.
+- `--dry-run` also samples ten IOCs when the IOC feed is on.
+
 ## 0.6.0 — 2026-09-27
 
 This release has still not ingested a live alert; tenant acceptance remains open.

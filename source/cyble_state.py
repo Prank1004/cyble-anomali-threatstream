@@ -20,10 +20,12 @@ from typing import Any, Iterator
 
 
 STATE_KEY = "cyble_state_v1"
+IOC_STATE_KEY = "cyble_ioc_state_v1"
 DATE_FIELDS = {"created_at", "updated_at"}
 # created_at_reconcile re-reads settled creation windows after a delay so
 # alerts that became searchable late are still collected.
-STREAM_FIELDS = DATE_FIELDS | {"created_at_reconcile"}
+# last_seen is the IOC feed's stream, kept under IOC_STATE_KEY.
+STREAM_FIELDS = DATE_FIELDS | {"created_at_reconcile", "last_seen"}
 UTC = timezone.utc
 
 
@@ -61,6 +63,7 @@ class CheckpointState:
         initial_start: datetime,
         window_seconds: int,
         overlap_seconds: int,
+        state_key: str = STATE_KEY,
     ) -> None:
         if not isinstance(config, dict):
             raise ValueError("Cyble feed configuration must be an object.")
@@ -79,13 +82,13 @@ class CheckpointState:
             self._initial_start - self._overlap
         except OverflowError:
             raise ValueError("Cyble checkpoint overlap exceeds the supported date range.") from None
-        if STATE_KEY in config:
-            state = copy.deepcopy(config[STATE_KEY])
+        if state_key in config:
+            state = copy.deepcopy(config[state_key])
             self._validate_state(state, scope, now)
         else:
             state = {"version": 1, "scope": scope, "streams": {}}
         self._state = state
-        config[STATE_KEY] = state
+        config[state_key] = state
 
     @staticmethod
     def _validate_state(state: Any, scope: str, now: datetime) -> None:
@@ -119,7 +122,7 @@ class CheckpointState:
     def _stream(self, service: str, date_field: str) -> dict[str, Any]:
         _validate_service(service)
         if date_field not in STREAM_FIELDS:
-            raise ValueError("Cyble checkpoint stream must be created_at, updated_at, or created_at_reconcile.")
+            raise ValueError("Cyble checkpoint stream must be created_at, updated_at, created_at_reconcile, or last_seen.")
         fields = self._state["streams"].setdefault(service, {})
         return fields.setdefault(date_field, {"cursor": _iso(self._initial_start)})
 

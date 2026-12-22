@@ -69,7 +69,7 @@ Pagination counts and continuation fields (`total`, `totalCount`, `next`, `hasMo
 
 Reports use `Report(threat_model_type="tipreport")`, private visibility, and amber TLP by default. The raw validated alert ID is the report identity in both content modes. Native Indicators are associated through the Feed SDK. The default threat type is `malware`; configure it to match your feed's semantics. A syntactically valid domain or URL is not proof of maliciousness.
 
-Cyble confidence and risk labels are not converted to an Anomali confidence score because the scales are not established as equivalent. CVEs remain in bulletin context; this connector does not create a separate native vulnerability object for every CVE.
+Cyble confidence and risk labels on alerts are not converted to an Anomali confidence score because the scales are not established as equivalent. The optional IOC feed is different: its `risk_score` is already 0-100, the same range as ThreatStream confidence, and is sent as confidence unless `CYBLE_IOC_MAP_CONFIDENCE=false`. CVEs remain in bulletin context; this connector does not create a separate native vulnerability object for every CVE.
 
 ## Observed service details
 
